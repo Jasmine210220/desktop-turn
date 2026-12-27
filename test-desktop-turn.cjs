@@ -285,6 +285,51 @@ function runTests() {
     assert.equal(lock.release('writer', h.id).released, true);
   });
 
+  test('Windows handoff retries only transient directory errors', { skip: process.platform !== 'win32' }, t => {
+    const { root, dir, lock } = fixture(t);
+    fs.mkdirSync(root);
+    const fail = code => { throw Object.assign(Error('simulated handoff'), { code }); };
+    const mkdir = fs.mkdirSync;
+    let attempts = 0;
+    const create = t.mock.method(fs, 'mkdirSync', (target, options) => {
+      if (++attempts < 3) fail('EPERM');
+      return mkdir(target, options);
+    });
+    const h = lock.take('writer');
+    assert.equal(h.acquired, true);
+    assert.equal(attempts, 3);
+    assert.equal(lock.take('reader').code, 'LOCK_BUSY');
+    assert.equal(attempts, 4); // EEXIST must never trigger a retry.
+    create.mock.restore();
+
+    const remove = t.mock.method(fs, 'rmdirSync', () => fail('ENOTEMPTY'), { times: 1 });
+    assert.equal(lock.release('writer', h.id).released, true);
+    remove.mock.restore();
+    assert.equal(fs.existsSync(dir), false);
+    const denied = t.mock.method(fs, 'mkdirSync', () => fail('EACCES'));
+    assert.equal(lock.take('reader').code, 'PERMISSION_DENIED');
+    assert.equal(denied.mock.callCount(), 3);
+    denied.mock.restore();
+    assert.equal(fs.existsSync(dir), false);
+  });
+
+  test('a foreign entry appearing during release is never removed', t => {
+    const { dir, lock } = fixture(t);
+    const h = lock.take('writer');
+    const extra = path.join(dir, 'unexpected');
+    const unlink = fs.unlinkSync;
+    const race = t.mock.method(fs, 'unlinkSync', file => {
+      unlink(file);
+      fs.writeFileSync(extra, 'untouched');
+    });
+    assert.equal(lock.release('writer', h.id).released, false);
+    race.mock.restore();
+    assert.equal(fs.readFileSync(extra, 'utf8'), 'untouched');
+    assert.equal(lock.take('reader').acquired, false);
+    fs.unlinkSync(extra);
+    fs.rmdirSync(dir);
+  });
+
   test('interrupted writes and denied access fail closed', t => {
     const { lock, dir } = fixture(t);
     const write = t.mock.method(fs, 'writeFileSync', () => {

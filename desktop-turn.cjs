@@ -60,6 +60,22 @@ function ioCode(err) {
   return 'IO_ERROR';
 }
 
+// A pending deletion can briefly deny opens on Windows. Give file handles
+// time to close. Never retry EEXIST, remove contents or replay a whole turn.
+function directoryOp(operation, transient) {
+  for (let i = 0; ; i++) {
+    try { return operation(); }
+    catch (err) {
+      if (process.platform !== 'win32' || !transient.includes(err.code) || i >= 2) throw err;
+      pauseForClose(i);
+    }
+  }
+}
+
+function pauseForClose(attempt) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, attempt === 0 ? 4 : 12);
+}
+
 function threadRole(raw) {
   const key = typeof raw === 'string' ? raw.toLowerCase() : '';
   if (!validId(key) || key === '00000000-0000-0000-0000-000000000000') {
@@ -124,10 +140,13 @@ function marker(root) {
 
   function inspect() {
     const first = readMarker();
-    // Windows can return EPERM when a reader opens a file being deleted.
-    // Recheck once, read-only. A changing result must never grant a turn.
-    if (first.code === 'PERMISSION_DENIED' && readMarker().code !== first.code) {
-      return blocked('LOCK_UNCONFIRMED');
+    if (first.code === 'PERMISSION_DENIED') {
+      // Read-only checks. Even if the marker disappears, never grant this turn.
+      const windows = process.platform === 'win32';
+      for (let i = 0; i < (windows ? 2 : 1); i++) {
+        if (windows) pauseForClose(i);
+        if (readMarker().code !== first.code) return blocked('LOCK_UNCONFIRMED');
+      }
     }
     return first;
   }
@@ -145,7 +164,7 @@ function marker(root) {
       const id = randomUUID();
       try {
         // Only this non-recursive mkdir decides who gets the turn.
-        fs.mkdirSync(dir, { mode: 0o700 });
+        directoryOp(() => fs.mkdirSync(dir, { mode: 0o700 }), ['EPERM', 'EACCES']);
       } catch (err) {
         if (err.code !== 'EEXIST') throw err;
         const now = state();
@@ -174,7 +193,8 @@ function marker(root) {
     if (actual.file !== file) return denied('INVALID_HANDLE');
     try {
       fs.unlinkSync(file);
-      fs.rmdirSync(dir);
+      // Only the caller that unlinked its matching record reaches this point.
+      directoryOp(() => fs.rmdirSync(dir), ['ENOTEMPTY', 'EPERM', 'EACCES']);
       return { state: 'released', released: true };
     } catch (err) {
       return failure(ioCode(err), { state: 'busy', released: false });
