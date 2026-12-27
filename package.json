@@ -1,0 +1,14 @@
+{
+  "name": "desktop-turn",
+  "version": "0.1.1",
+  "description": "A cooperative desktop lock for local agents and scripts. One file, no daemon.",
+  "private": true,
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "main": "desktop-turn.cjs",
+  "bin": { "desktop-turn": "desktop-turn.cjs" },
+  "scripts": {
+    "test": "node --test test-desktop-turn.cjs && node test-stress.cjs",
+    "stress": "node test-stress.cjs"
+  }
+}
