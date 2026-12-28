@@ -1,95 +1,134 @@
-# desktop-turn
+<p align="center">
+  <img src="assets/logo.png" width="112" height="112" alt="">
+</p>
+<h1 align="center">desktop-turn</h1>
+<p align="center"><strong>多个窗口同时干活，需要用鼠标键盘时再排队。</strong></p>
+<p align="center">
+  <a href="README.md">English</a> ·
+  <a href="desktop-turn.cjs">单文件脚本</a> ·
+  <a href="examples/agents.md#中文">接入指令</a> ·
+  <a href="CHANGELOG.md">更新记录</a> ·
+  <a href="LICENSE">MIT</a>
+</p>
 
-[English](README.md) · [更新日志](CHANGELOG.md)
+我同时开了几个 Codex 窗口。一个窗口刚点进编辑器的搜索框，另一个就弹出了文件选择框。第一个窗口接着敲下的 `report.csv`，全进了第二个窗口的文件名输入框。
 
-同时开几个 Codex 窗口做桌面自动化时，偶尔会遇到这种情况。一个窗口刚在编辑器里点了搜索框，另一个窗口就打开了系统的文件选择框。键盘焦点跟着切了过去，原本要搜的文件名就打进了文件选择框。
+给每个窗口分配自己的浏览器标签，能解决大部分网页操作互相干扰的问题。可一旦碰到系统弹窗或模拟键盘输入，大家用的还是同一个桌面。
 
-给每个助手分配独立的浏览器标签页，可以让它们各自处理网页。但只要用到系统弹窗、鼠标或键盘，几个助手就得共用同一个前台桌面。
+**desktop-turn** 是一个很小的 Node.js 命令行工具。它让几个窗口共用一把锁。第一个窗口从点击搜索框到按下回车，一直持有这把锁。它一释放，下一个窗口就能接着用。读文件、跑测试、操作各自的后台标签都可以照常进行。
 
-`desktop-turn` 是一个用 Node.js 写的命令行工具。它给同一台电脑上的自动化脚本和 AI 助手提供一把共享锁。谁拿到锁，谁就可以完成这一小段桌面操作。其他窗口仍然可以读文件、跑测试或处理自己的后台标签页。
+![用户打字时五个窗口排队，没有窗口持锁。用户停手后，A 到 E 依次取得并释放桌面，全程没有重叠。](assets/five-agents.gif)
 
-![没加锁时，A 把文件名输进了 B 的弹窗。加锁后，B 等 A 完成搜索并释放锁，再次申请成功后才打开弹窗。](assets/desktop-turn-demo.gif)
+### 跑一次五窗口演示
 
-## 锁应该加在哪里
-
-以搜索文件为例，在点击搜索框之前申请锁，输入文件名、按下回车后再释放。如果点完就释放，另一个窗口仍然有机会在输入前抢走焦点。等待搜索结果时，通常就可以把桌面让出来了。
-
-所有参与者都要遵守这个约定。`desktop-turn` 不监听键盘鼠标，也无法阻止用户或其他程序操作桌面。用户接手时，脚本应立即停下并释放自己持有的锁。
-
-## 运行示例
-
-需要 Node.js 20 或更高版本。下载项目后，在项目目录执行下面的命令，无需安装依赖。
-
-```sh
-node examples/demo.cjs
-```
-
-示例在临时目录里模拟两个窗口，不会操作桌面，也不会占用你正在使用的锁。
-
-```text
-A status: free
-B status: free
-agent-a acquired
-agent-b: LOCK_BUSY
-agent-a released
-agent-b acquired
-agent-b can now proceed
-agent-b released
-```
-
-A 和 B 查到的状态都是 `free`，为什么 B 第一次申请会失败？
-
-`status` 只读取查询那一刻的状态。执行 `take` 时，两个窗口都会尝试在同一位置创建名为 `desktop-in-use` 的目录。A 先创建成功，写入占用记录，拿到本次申请的 `id`。轮到 B 时目录已经存在，申请就会失败。B 不会自动排队，等 A 释放后还需要重新申请。
-
-## 接入自己的项目
-
-运行时只需要 [desktop-turn.cjs](desktop-turn.cjs) 这一个文件。把它放在各个窗口都能访问的位置，在每个窗口使用的终端里分别运行一次诊断。
+准备好 Node.js 20 或更高版本，运行下面三行就行，无需安装依赖。
 
 ```sh
-node desktop-turn.cjs doctor
+git clone https://github.com/Jasmine210220/desktop-turn.git
+cd desktop-turn
+node examples/five-agents.cjs
 ```
 
-如果脚本不在当前目录，换成脚本的绝对路径。对照输出中的 `directory`，确认各窗口访问的是同一个本地目录。**脚本可以放在不同位置，锁目录必须共用。** 如果两个窗口各用一个锁目录，它们就可能同时申请成功。
+[演示程序](examples/five-agents.cjs)在临时目录里同时发起五次请求。取号、排队、拿锁和释放都走真实代码，用户输入由程序模拟。它不会发送按键，也不会碰你正在使用的锁。上面的动图把等待时间缩短了，方便看清交接过程。
 
-### 给 Codex 或其他 AI 助手使用
+<details>
+<summary>两个窗口都看到 <code>free</code>，为什么还会打架？</summary>
 
-把 [Agent 协作指令](examples/agents.md) 里的中文段落放进每个会话的常用指令，替换其中的脚本路径。只把文件放进项目，助手不会自动调用它。
+![没加锁时，A 把文字敲进了 B 的弹窗。加锁后，B 等 A 搜索完再操作。](assets/desktop-turn-demo.gif)
 
-每个会话需要一个稳定的代号（`role`）。可以直接取名，如 `editor` 和 `uploader`。Codex 会话也可以运行 `node desktop-turn.cjs role`，用 `CODEX_THREAD_ID` 生成代号。其他环境可以运行一次 `node desktop-turn.cjs new-role`，保存返回的代号供这个会话后续使用。
+运行 `node examples/demo.cjs` 可以复现这个过程。两个窗口都查到 `free`，只能说明查询那一刻桌面空着。等它们分别执行 `take`，谁先创建出同一个 `desktop-in-use` 目录，谁就拿到本次凭据。另一个窗口会收到 `LOCK_BUSY`。查状态不会预留位置。
 
-### 在脚本里申请和释放
+</details>
 
-下面是一次完整的命令行交互。为方便阅读，示例把实际返回的 UUID 缩写成了 `<id>`。
+## 接到自己的窗口里
+
+1. 把 [desktop-turn.cjs](desktop-turn.cjs) 放到各窗口能访问的位置。日常使用只需要这一个文件。
+2. 在每个窗口实际运行命令的环境里执行 `node desktop-turn.cjs doctor`，核对版本和 `directory`。脚本可以各放一份，但锁目录必须指向同一个本地目录。
+3. 每个会话固定用一个不同的代号。Codex 里运行 `node desktop-turn.cjs role` 就能取得。其他环境可以自己起名，比如 `editor`，也可以运行一次 `node desktop-turn.cjs new-role` 并保存返回的代号。
+4. 把[这段接入指令](examples/agents.md#中文)写进各窗口会读取的常驻规则，换成自己的脚本路径。已经打开的会话要确认读到了新规则。仅仅下载脚本，窗口还不知道什么时候该调用它。
+
+**从 0.1.1 升级**可以沿用原来的代号和锁目录。先让当前窗口用完并释放，再一起更新脚本和指令。旧版能识别锁，但看不到排队的窗口。新版默认在本机记录命令行使用情况，如需关闭，设置环境变量 `DESKTOP_TURN_LOG=0`。
+
+## 什么时候申请前台
+
+| 接在 `node desktop-turn.cjs` 后面的命令 | 行为 | 系统 |
+| --- | --- | --- |
+| `foreground editor` | 直接申请。轮到自己且锁空闲时，确认用户已连续 10 秒没有输入。默认最多等 300 秒。 | Windows 交互式桌面 |
+| `wait editor` | 排队等锁，调用方自行检查用户是否空闲。默认最多等 60 秒。 | Windows、macOS、Linux |
+| `take editor` | 只试一次。看到有窗口持锁或正在排队就立即返回。 | Windows、macOS、Linux |
+
+在 Windows 上，已经获准的操作一旦需要前台，就直接执行 `foreground`。如果用户刚发完消息，队首会**保留位置，先不拿锁**。命令还在运行时，继续跟进同一个进程即可。`foreground` 和 `wait` 都可以在代号后面加上 1 到 300 之间的整数来指定等待秒数。
 
 ```console
-$ node desktop-turn.cjs status
-{"state":"free"}
-
-$ node desktop-turn.cjs take editor
+$ node desktop-turn.cjs foreground editor
 {"state":"acquired","owner":"editor","id":"<id>","acquired":true}
+
+$ node desktop-turn.cjs idle
+{"idle":true,"thresholdSeconds":10}
 
 $ node desktop-turn.cjs release editor <id>
 {"state":"released","released":true}
 ```
 
-实际的桌面操作放在 `take` 成功之后、`release` 之前。申请时检查退出码为 `0`、`acquired` 为 `true`、`owner` 是自己的代号，并保存返回的完整 `id`。即使上一步查到空闲，申请仍可能失败。此时不要操作前台。
+上面用 `<id>` 代替了实际返回的 UUID。代号代表窗口，`id` 只代表这一次占用。即使同一个窗口又拿了一次锁，上一次迟到的释放命令也解不开它。
 
-`role` 标识哪个会话在操作，`id` 标识这个会话的哪一次申请。例如，`editor` 连续用了两次桌面，第一次延迟到达的释放命令无法解开第二次的锁。
+- **拿锁**要同时满足四个条件。退出码是 `0`，`acquired` 是 `true`，`owner` 是自己，并且收到了本次 `id`。临时保管它，马上安排好清理步骤。
+- **操作**前再确认用户空闲、焦点正确、任务仍在授权范围内。此时完成点击、输入、回车等连续操作。用户一接手就停下。等下载、等回复、跑长任务之前先释放。
+- **释放**放在 `finally` 里。操作失败、取消或者决定不操作也要执行。核实退出码为 `0` 且 `released` 为 `true`。
 
-建议把释放放进 `finally`，并检查返回值中的 `released` 是否为 `true`。仓库里有两份可以直接运行的示例，都使用临时目录。
+Windows 通过 PowerShell 调用 `GetLastInputInfo`，只检查距上次输入过了多久，不读取按键内容、指针位置或窗口标题。无法检测时，`foreground` 和 `idle` 会返回 `IDLE_UNKNOWN`。macOS 和 Linux 可以配合自己的用户活动检测使用 `wait`。
 
-| 示例 | 运行方式 | 模拟操作出错 |
-| --- | --- | --- |
-| [Node.js](examples/automation.cjs) | `node examples/automation.cjs` | 加 `--fail` |
-| [PowerShell](examples/powershell.ps1) | `.\examples\powershell.ps1` | 加 `-SimulateError` |
+**这是一把靠参与者自愿遵守的锁。** 它不会拦截人的操作，也管不住没接入的程序。拿到锁不会增加业务权限，平台审批、登录验证仍然照常进行。
 
-接入时，Node.js 可以将 `marker(dataDir())` 传给示例里的 `withTurn`。PowerShell 可以复用 `Invoke-DesktopTurn` 函数和脚本路径定义，去掉示例末尾创建临时目录的部分。若桌面操作由子进程执行，要等它结束再释放。
+## 看看谁在等谁
 
-## 技术细节
+```sh
+node desktop-turn.cjs status
+node desktop-turn.cjs queue
+node desktop-turn.cjs history 10
+node desktop-turn.cjs stats 7
+```
 
-### 锁目录与记录格式
+前两行分别看当前持有者和排队顺序。锁空着，队列里却有人，可能是队首还在等用户停手。后两行分别看最近 10 条已结束的申请或释放记录，以及最近 7 个自然日各窗口的统计。
 
-默认目录按系统账户划分，首次申请时创建。可通过环境变量 `DESKTOP_TURN_DIR` 指定其他本地绝对路径。建议使用本地磁盘，避开网络共享、同步盘和会被定期清空的目录。
+| 字段 | 含义 |
+| --- | --- |
+| `waitCalls` | 调用了多少次 `wait` 或 `foreground`，包括立即拿到的情况 |
+| `queued` | 其中有多少次确实碰到其他窗口持锁或排在前面 |
+| `idleWaits` | 因为用户最近有输入，推迟拿锁的次数 |
+| `releaseErrors` | 释放失败的次数 |
+
+一次请求可能既等过别的窗口，也等过用户。命令行日志只保存在数据目录的 `usage/` 下，包含时间、代号、结果和耗时，不记录释放凭据或任务内容。代号里请勿放敏感信息。新建当天日志时清理 14 个自然日以前的旧日志，每天写到约 2 MiB 就停止追加。日志可能缺失，写入失败不会改变拿锁或释放结果。直接调用 Node API 不写日志。
+
+## 如果一直轮不到自己
+
+**排队的票可以超时，已经拿到的锁永不过期。** 申请命令正常退出后，窗口才开始实际操作。只看进程是否还在、锁挂了多久，都判断不了对方是否用完。
+
+先运行只读的 `node desktop-turn.cjs doctor` 和 `node desktop-turn.cjs queue`，核对目录、持有者和时间。只有原持有者在停止操作后，才能用对应的 `id` 释放。凭据丢了或释放结果不明时，暂停相关前台操作，请使用者核查。不要删锁、换目录绕过或按时长接管。
+
+<details>
+<summary>常见错误怎么处理</summary>
+
+| 错误码 | 处理方式 |
+| --- | --- |
+| `LOCK_BUSY`、`QUEUE_BUSY` | 先让出。如果任务可以等，使用排队命令。 |
+| `WAIT_TIMEOUT`、`WAIT_CANCELLED` | 没拿到锁。确认任务仍然有效再决定是否重新申请。 |
+| `ALREADY_HELD` | 检查本窗口是否还持有上一把锁，避免重复申请。 |
+| `IDLE_UNKNOWN` | 停止前台操作，核对系统与会话是否支持空闲检测。 |
+| `LOCK_UNCONFIRMED` | 可能正在交接，稍后再做只读检查。 |
+| `LOCK_CORRUPTED`、`QUEUE_INVALID` | 保留现场，暂停操作并检查目录。 |
+| `OWNER_MISMATCH`、`INVALID_HANDLE`、`LOCK_FREE` | 释放未成功，核对原申请结果。 |
+| `INVALID_THREAD`、`INVALID_OWNER`、`USAGE` | 检查会话标识、代号和命令参数。 |
+| `INVALID_ROOT`、`PERMISSION_DENIED`、`IO_ERROR` | 检查路径、权限和本机磁盘。 |
+
+`queueWarning` 说明清理排队票时遇到问题，这时仍可能已经拿到锁。停止前台操作，先释放已确认拿到的锁，再检查队列。`doctor` 的 `recordValid` 为 `true` 表示记录有效，`false` 表示结构有误，`null` 表示空闲或无法确认。时间戳在未来时会显示 `clockSkew: true`。
+
+</details>
+
+<details>
+<summary>存储位置、排队顺序和命令输出</summary>
+
+可用环境变量 `DESKTOP_TURN_DIR` 指定本地绝对路径。避免使用同步目录、网络共享盘和会被自动清理的目录。
 
 | 系统 | 默认目录 |
 | --- | --- |
@@ -97,46 +136,18 @@ $ node desktop-turn.cjs release editor <id>
 | macOS | `~/Library/Application Support/desktop-turn` |
 | Linux | `~/.local/state/desktop-turn` |
 
-占用期间，目录里会多出一个文件，路径为 `desktop-in-use/<role>--<id>.json`。文件内容只有开始时间 `since`。释放时，程序核对代号和本次凭据，删除对应文件，再移除空目录。整个过程无需常驻服务。
+- `desktop-queue/` 以票号排序。几乎同时申请的窗口可能拿到相同票号，此时按随机标识统一决定先后。过期票不参与排序，后续申请会尝试清理。
+- `desktop-in-use/<role>--<id>.json` 记录取得锁的时间。能查看文件名或命令行参数的本机进程可能看到凭据，请只在可信的参与者之间使用。
+- 代号长 1 到 48 个字符，以小写英文字母开头，可含小写英文字母和数字，组间可用单个连字符。Codex 的代号由 `CODEX_THREAD_ID` 派生。
+- `--help --pretty` 显示方便人读的帮助。其余命令输出一行 JSON。退出码 `0` 表示命令成功，`2` 表示拒绝或出错。成功查到 `busy` 也会返回 `0`。
+- `history [count]` 可查 1 到 100 条，默认 10 条。`stats [days]` 可查 1 到 14 天，默认 14 天。
 
-v0.1.0 和 v0.1.1 的默认目录及记录格式相同。如果从早期把锁放在脚本旁边的版本迁移，先暂停所有窗口，确认原持有者已释放，再一起切换。
+</details>
 
-手动指定的代号长度为 1 到 48 个字符，以小写英文字母开头，可以包含数字和单个连字符，末尾不能是连字符。`status` 和 `doctor` 不会返回 `id`，但能读取文件名或命令行的本机程序可能看见它。请只在互相信任的程序之间使用。
+## 示例和测试
 
-### 命令输出
+[Node.js 示例](examples/automation.cjs)和 [PowerShell 示例](examples/powershell.ps1)用临时目录演示 `wait` 和释放。运行 `node examples/automation.cjs --fail` 或 `.\examples\powershell.ps1 -SimulateError` 可以观察出错后如何释放。接到实际任务时，需要自行检查用户活动，并等负责前台操作的子进程结束再释放。
 
-`node desktop-turn.cjs --help --pretty` 显示命令说明。去掉 `--pretty` 可获取 JSON 格式的命令列表。`--version` 返回版本号。
+运行 `npm test` 检查互斥、排队、模拟输入和本地日志。[压力测试](test-stress.cjs)会启动 8 个进程，共尝试 800 次，另用独立文件检测是否有重叠操作。
 
-除易读帮助外，各命令向标准输出写一行 JSON。退出码 `0` 表示命令执行成功，`2` 表示请求被拒或发生错误。例如，`status` 查到 `busy` 时可以正常退出，而此时执行 `take` 会返回 `acquired: false`，退出码为 `2`。
-
-### 锁一直处于占用状态怎么办
-
-`take` 命令返回后，调用它的脚本才开始操作桌面。因此，`take` 进程退出不会释放锁。如果脚本崩溃或电脑断电，锁可能保留下来。**锁没有自动过期时间。**
-
-先暂停前台操作，运行 `node desktop-turn.cjs doctor`。查看 `directory`、`owner` 和 `since`。`ageSeconds` 表示从记录写入到现在经过的秒数，不能据此判断持有者是否已经退出。
-
-`doctor` 只读，不会尝试修复记录。`recordValid` 为 `true` 表示记录有效，`false` 表示结构异常，空闲或无法确认时为 `null`。如果记录时间晚于本机时间，`clockSkew` 为 `true`，`ageSeconds` 为 `null`。
-
-| 命令返回的错误码 | 含义与处理 |
-| --- | --- |
-| `LOCK_BUSY` | 已有人占用。可以先做别的事，需要桌面时再申请。 |
-| `LOCK_UNCONFIRMED` | 记录可能正在写入或移除。稍后再做一次只读检查。 |
-| `LOCK_CORRUPTED` | 目录结构或记录异常。暂停相关操作，保留现场供用户检查。 |
-| `OWNER_MISMATCH`、`INVALID_HANDLE`、`LOCK_FREE` | 本次释放未成功。核对代号、本次凭据和当前状态。 |
-| `INVALID_THREAD`、`INVALID_OWNER`、`USAGE` | 检查会话 ID、代号格式和命令参数。 |
-| `INVALID_ROOT`、`PERMISSION_DENIED`、`IO_ERROR` | 检查目录配置、访问权限和磁盘状态。 |
-
-如果原持有者仍保留本次 `id`，确认操作结束后可按正常流程释放。凭据丢失或释放结果不明时，应让所有相关窗口停止前台操作，交由用户核实。工具没有强制解锁命令，助手不应自行删锁或换目录绕过占用。
-
-## 测试
-
-```sh
-node --test test-desktop-turn.cjs
-node test-stress.cjs
-```
-
-也可以用 `npm test` 一次运行两组测试。[压力测试](test-stress.cjs) 启动 8 个进程，每个进程申请 100 次，另用一个独占文件检测受保护的操作是否重叠。各进程成功次数会随调度变化，工具不保证按申请顺序分配。
-
-## 许可证
-
-本项目采用 [MIT 许可证](LICENSE)，版权归 Jasmine210220 所有（2026）。单独分发 `desktop-turn.cjs` 时，请保留文件开头的完整许可声明。
+[MIT](LICENSE) © 2026 Jasmine210220。单文件脚本内含完整许可证。

@@ -7,9 +7,7 @@ const { marker } = require('../desktop-turn.cjs');
 // Supply a shared lock and an already authorized action when integrating.
 // Any background work and user-idle checks belong to the caller.
 async function withTurn(lock, role, action) {
-  const before = lock.state();
-  if (before.state !== 'free') throw Error(before.code || 'LOCK_BUSY');
-  const h = lock.take(role);
+  const h = await lock.wait(role);
   if (h.acquired !== true || h.owner !== role || !h.id) throw Error(h.code || 'Missing handle');
   try {
     // Await the entire action. A detached child could outlive the lock.
@@ -31,6 +29,8 @@ async function demo() {
     });
   } finally {
     if (lock.state().state !== 'free') throw Error('Stop and inspect the test directory');
+    const line = path.join(root, 'desktop-queue');
+    if (fs.existsSync(line)) fs.rmdirSync(line);
     fs.rmdirSync(root);
     console.log('Temporary turn released.');
   }

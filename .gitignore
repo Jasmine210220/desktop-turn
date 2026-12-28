@@ -1,5 +1,7 @@
 node_modules/
 desktop-in-use/
+desktop-queue/
+usage/turn-*.jsonl
 *.log
 *.tgz
 .DS_Store

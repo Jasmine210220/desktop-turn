@@ -32,7 +32,7 @@ function runTests() {
     const root = path.join(home, 'shared state');
     const dir = path.join(root, 'desktop-in-use');
     const env = { SystemRoot: process.env.SystemRoot || '', HOME: home,
-      USERPROFILE: home, LOCALAPPDATA: home, DESKTOP_TURN_DIR: root };
+      USERPROFILE: home, LOCALAPPDATA: home, DESKTOP_TURN_DIR: root, DESKTOP_TURN_LOG: '0' };
     function cli(args, expected = 0, overrides = {}) {
       const proc = spawnSync(process.execPath, [source, ...args], {
         cwd: home, windowsHide: true, encoding: 'utf8', timeout: 15000,
