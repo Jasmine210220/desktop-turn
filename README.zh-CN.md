@@ -19,14 +19,13 @@
 
 ![用户打字时五个窗口排队，没有窗口持锁。用户停手后，A 到 E 依次取得并释放桌面，全程没有重叠。](assets/five-agents.gif)
 
-### 跑一次五窗口演示
+### 试试五窗排队和文件交接
 
-准备好 Node.js 20 或更高版本，运行下面三行就行，无需安装依赖。
+[下载项目压缩包](https://github.com/Jasmine210220/desktop-turn/releases/download/v0.3.0/desktop-turn-v0.3.0.zip)，解压后在项目目录运行下面两行。需要 Node.js 20 或更高版本，无需安装依赖。第二个演示展示文件选择框关闭后的交接。
 
 ```sh
-git clone https://github.com/Jasmine210220/desktop-turn.git
-cd desktop-turn
 node examples/five-agents.cjs
+node examples/upload.cjs
 ```
 
 [演示程序](examples/five-agents.cjs)在临时目录里同时发起五次请求。取号、排队、拿锁和释放都走真实代码，用户输入由程序模拟。它不会发送按键，也不会碰你正在使用的锁。上面的动图把等待时间缩短了，方便看清交接过程。
@@ -79,6 +78,30 @@ $ node desktop-turn.cjs release editor <id>
 Windows 通过 PowerShell 调用 `GetLastInputInfo`，只检查距上次输入过了多久，不读取按键内容、指针位置或窗口标题。无法检测时，`foreground` 和 `idle` 会返回 `IDLE_UNKNOWN`。macOS 和 Linux 可以配合自己的用户活动检测使用 `wait`。
 
 **这是一把靠参与者自愿遵守的锁。** 它不会拦截人的操作，也管不住没接入的程序。拿到锁不会增加业务权限，平台审批、登录验证仍然照常进行。
+
+## 文件选完了，什么时候交还桌面？
+
+比如选完 `report.csv`，文件框关了，网页却还没显示文件名。这时应用可能还在校验路径，也可能会再弹一个确认框。判断是否可以正常交接，要看应用是否接收了**这一次选择**，以及前台是否还需要输入。
+
+在项目目录中运行 `node examples/upload.cjs`。[演示](examples/upload.cjs)用临时锁和模拟窗口走完选文件、应用接收、后台传输、再次申请处理新弹窗的过程。不会上传文件，也不会读取真实前台。
+
+1. **每次输入前**，先从可信的自动化工具取得预期窗口的进程号和窗口句柄。在已持锁的 Windows 会话运行 `guard <代号> <本次id> <PID> <HWND>`，命令前加 `node desktop-turn.cjs`。两个编号都用十进制。仅在退出码为 0 且 `ok: true` 时继续。再确认具体标签、控件和授权。不能把碰巧处于前台的窗口当作预期目标。
+2. **选完文件后**，核对原应用显示的文件与本次选择一致、已经接手处理且不再需要前台输入。可用 `guard <代号> <本次id> <应用PID> <应用HWND> 250` 短暂复查焦点，然后再次核对应用状态。最后一个参数是稳定毫秒数，范围 0–2000。脚本无法仅凭焦点判断文件是否已被接收。
+3. **交还桌面**时按原流程在 `finally` 里立即释放，后台传输继续。检测失败、用户活动、取消、超时、意外弹窗都要停止操作并释放，不能把它们算作上传成功。之后如需处理授权范围内的新弹窗，用新的一次申请和对应的目标重新检查。不要猜测上次结果或自动重发文件。
+
+<details>
+<summary>Node.js 接入和心跳诊断</summary>
+
+文件框还在关闭时，给 `settle` 传入 `fromWindow`，值为点击前已核验的那个弹窗目标。只在初始 `pending` 期间容许它短暂存在，最多 500 毫秒。焦点一回到原应用，这个例外就结束。未知窗口、弹窗重现或用户输入会中止检查。这个选项不会允许任何点击。
+
+有些自动化驱动的模拟点击也会刷新 Windows 最近输入时间。此时内置探针会保守地返回 `USER_ACTIVE`。应当先停止并释放，不能持锁等满 10 秒。若自动化工具能可靠区分用户操作与自身输入，可提供专用的 `probe`。不要直接把 `idle` 写死为真。
+
+- `await lock.guard(role, id, target, options)` 检查本次锁、用户空闲和目标。示例目标为 `{ pid: 123, hwnd: '456' }`，句柄使用字符串避免精度丢失。Windows 默认用一个短时 PowerShell 进程采样。其他系统需要提供只读的 `probe(signal)`，返回 `{ pid, hwnd, idle }`。系统或驱动生成的输入也可能触发空闲保护。采样只代表检查时的情况。
+- `await lock.settle(role, id, target, { readState, probe })` 用来检查选完文件后原应用的状态。Windows 可省略 `probe`。由接入方实现只读的 `readState(signal)`，返回 `pending`、`accepted`、`cancelled` 或 `modal`。只有 `accepted` 持续稳定才返回 `ok: true`。回到 `pending` 会重新计时。两种回调都要响应取消，回调中不要点击、发送或重试上传。
+- 默认每 75 毫秒复查，`settle` 要求稳定 250 毫秒，`guard` 默认单次检查。可设置 `pollMs`（10–500）、`stableMs`（`settle` 为 1–2000）、`timeoutMs`（1–10000，默认 5000）和 `signal`。异步超时会放弃结果，无法强制终止阻塞中的同步代码。两个接口都不申请、不释放，调用者必须保证清理。
+- `heartbeat <代号> <本次id>` 或 `lock.heartbeat(role, id)` 可选。它只更新时间戳。持锁时 `doctor` 显示 `lastSignalAt` 和 `signalAgeSeconds`，以锁记录创建或最近一次心跳为准。没有常驻计时器。心跳很旧不能证明进程已退出，锁不会自动失效。
+
+</details>
 
 ## 看看谁在等谁
 

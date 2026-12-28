@@ -18,10 +18,10 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
-      - run: node --test test-desktop-turn.cjs test-queue.cjs test-foreground.cjs test-usage.cjs
-      - run: node test-stress.cjs
+      - run: npm test
       - run: node examples/demo.cjs
       - run: node examples/five-agents.cjs
+      - run: node examples/upload.cjs
       - run: node examples/automation.cjs
       - if: runner.os == 'Windows'
         shell: pwsh

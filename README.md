@@ -19,12 +19,11 @@ Separate browser tabs help until a task needs the desktop. **desktop-turn** is a
 
 ### Try the five-agent demo
 
-With Node.js 20 or newer, run these commands. There are no packages to install.
+[Download the project ZIP](https://github.com/Jasmine210220/desktop-turn/releases/download/v0.3.0/desktop-turn-v0.3.0.zip) and extract it. Run the two demos from that folder with Node.js 20 or newer. The second follows a file from selection to background transfer. There are no packages to install.
 
 ```sh
-git clone https://github.com/Jasmine210220/desktop-turn.git
-cd desktop-turn
 node examples/five-agents.cjs
+node examples/upload.cjs
 ```
 
 The [demo](examples/five-agents.cjs) starts five requests in a temporary directory. The queue and lock are real. It simulates user activity, sends no keystrokes and leaves your configured lock alone. The animation above illustrates the handoff with the timing shortened.
@@ -75,6 +74,30 @@ The transcript abbreviates the returned UUID as `<id>`. Keep the actual value pr
 - In `finally`, release even after a failure or cancellation. Verify exit code `0` and `released: true`. A late release from a previous turn cannot unlock a newer turn.
 
 The Windows probe uses PowerShell and `GetLastInputInfo` to check elapsed time. It doesn't read keystrokes, pointer locations or window titles. When the probe is unavailable, `foreground` and `idle` return `IDLE_UNKNOWN`. On macOS and Linux, use `wait` with your own user-activity check. **The lock is cooperative.** It can't block a person or an uncooperative application, grant permissions or approve a platform prompt.
+
+## When can I release after choosing a file?
+
+The picker closes, but the app hasn't shown `report.csv` yet. It might be validating the path or opening another dialog. Look for evidence that the app accepted **this selection** and no longer needs foreground input.
+
+Run `node examples/upload.cjs` from the project folder. The [demo](examples/upload.cjs) uses a temporary lock and simulated UI. It never accesses the real foreground or uploads a file.
+
+1. **Before each input**, get the intended process and window from a trusted automation adapter. On Windows, while holding a turn, run `node desktop-turn.cjs guard <role> <id> <pid> <hwnd>` with decimal IDs. Require exit 0 and `ok: true`. Confirm the tab, control and authorization as well. Never assume the current foreground window is the intended target.
+2. **After selection**, verify that the host app has accepted the correct file and needs no further input. Run `guard <role> <id> <host-pid> <host-hwnd> 250` for a short focus check, then confirm the app state again. The final argument is the stability interval in milliseconds (0–2000). Focus alone cannot prove acceptance.
+3. **Release in finally** as soon as the transfer can continue in the background. On cancellation, user input, a failed check, timeout or unexpected modal, stop and release without assuming success. Handle a later dialog in a fresh authorized turn with its own target. Avoid replaying an upload with an uncertain outcome.
+
+<details>
+<summary>Node.js integration and heartbeat diagnostics</summary>
+
+For a dialog that takes time to close, pass the exact picker target you verified before clicking as `fromWindow` to `settle`. Only the initial pending phase can observe that picker, for at most 500 ms. Once the host appears, that exception ends. An unknown window, a returning picker or user input stops the check. No input is authorized during this transition.
+
+Some automation drivers refresh Windows' last input time with their own clicks. The built-in check then conservatively returns `USER_ACTIVE`. Stop and release immediately. Avoid holding the turn through the 10-second idle period. If the automation driver can reliably distinguish human input, supply its own `probe`. Never hardcode an idle reading in production.
+
+- `await lock.guard(role, id, target, options)` checks the exact grant, user inactivity and foreground identity. Use a target like `{ pid: 123, hwnd: '456' }`. A decimal string keeps all handle bits. Windows uses one short-lived PowerShell process per check. Other platforms need a read-only `probe(signal)` returning `{ pid, hwnd, idle }`. Synthetic input can also trigger the inactivity check. A sample only describes the instant observed.
+- `await lock.settle(role, id, target, { readState, probe })` checks the host after a selection. On Windows, `probe` is optional. Implement a read-only `readState(signal)` that returns `pending`, `accepted`, `cancelled` or `modal`. Only stable `accepted` samples yield `ok: true`. A return to `pending` restarts the interval. Respect cancellation in both callbacks and keep all clicks, submissions and retries outside them.
+- Checks poll every 75 ms. By default `settle` requires 250 ms of stability and `guard` samples once. Options include `pollMs` (10–500), `stableMs` (1–2000 for `settle`), `timeoutMs` (1–10000, default 5000) and `signal`. The timeout discards late async results. It cannot interrupt synchronous blocking code. Neither check acquires or releases a turn. Always clean up in the caller.
+- Optional `heartbeat <role> <id>` or `lock.heartbeat(role, id)` updates the existing marker's modification time. While held, `doctor` reports `lastSignalAt` and `signalAgeSeconds` from creation or the latest heartbeat. No timer runs between commands. A silent holder may still be active. A heartbeat never expires or transfers a lock.
+
+</details>
 
 ## See who waited
 

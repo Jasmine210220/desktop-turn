@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- Added a Windows `guard` command and a Node check for the exact grant, expected foreground PID, window handle and user inactivity. Automation adapters can supply their own observations.
+- Added `settle` to the Node API to confirm that the host accepted the file. The optional `fromWindow` handles a known picker that takes a moment to close. A new modal requires a separate turn. Try `node examples/upload.cjs` with simulated input.
+- Added an optional holder-only `heartbeat` and read-only last-signal diagnostics to `doctor`. The lock format and release rules are unchanged. A stopped heartbeat cannot grant a turn.
+- Added isolated tests for interrupted uploads, user takeover, delayed responses and a process exiting before release.
+- Fixed a false corruption report during Windows handoff. A record disappearing mid-read still blocks acquisition. Extra hard links still count as damage.
+
+Thanks to [biswal-prem-5677](https://github.com/openai/codex/discussions/71317#discussioncomment-20819536) for the file-picker handoff scenarios.
+
 ## 0.2.0
 
 - Added `foreground` and `idle` for interactive Windows sessions. The first caller in line waits for 10 seconds without input before acquiring the lock.

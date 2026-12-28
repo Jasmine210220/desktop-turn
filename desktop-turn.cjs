@@ -26,13 +26,14 @@ SOFTWARE.
 // Waiting tickets can time out. A desktop lock never expires.
 const fs = require('node:fs');
 const os = require('node:os');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
+const { createInterface } = require('node:readline');
 const path = require('node:path');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 
 const { setTimeout: sleep } = require('node:timers/promises');
 const { performance } = require('node:perf_hooks');
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const validId = id => typeof id === 'string' && uuid.test(id);
 const validOwner = name => typeof name === 'string' && name.length <= 48 &&
@@ -52,6 +53,13 @@ const messages = {
   WAIT_TIMEOUT: 'The waiting ticket expired without a turn.',
   WAIT_CANCELLED: 'The wait was cancelled.',
   IDLE_UNKNOWN: 'Unable to verify user inactivity. Leave the desktop alone.',
+  USER_ACTIVE: 'Recent input detected. Stop and release your turn.',
+  FOCUS_CHANGED: 'The foreground process or window changed. Stop and release.',
+  PROBE_FAILED: 'Unable to verify the foreground window and user activity.',
+  STATE_UNKNOWN: 'The application did not report a known handoff state.',
+  CHECK_TIMEOUT: 'The foreground check timed out. Stop and release.',
+  PICKER_CANCELLED: 'The selection was cancelled. Release without retrying.',
+  MODAL_OPEN: 'A new dialog requires a separate authorized turn.',
   ALREADY_HELD: 'This role already holds the lock. Do not queue behind yourself.',
   LOCK_UNCONFIRMED: 'The lock may be changing or incomplete. Stop and check status later.',
   LOCK_CORRUPTED: 'Unexpected lock contents. Stop and inspect without deleting anything.',
@@ -137,12 +145,16 @@ function marker(root, usage = {}) {
       const file = path.join(dir, name);
       const info = fs.lstatSync(file);
       if (!info.isFile() || info.size > 1024) return blocked('LOCK_CORRUPTED');
+      // On Windows, lstat can finish just after the holder unlinks the record.
+      // Reject this observation without treating a handoff as persistent damage.
+      if (info.nlink === 0) return blocked('LOCK_UNCONFIRMED');
+      if (info.nlink !== 1) return blocked('LOCK_CORRUPTED');
       if (!info.size) return blocked('LOCK_UNCONFIRMED');
       const record = JSON.parse(fs.readFileSync(file, 'utf8'));
       const since = record?.since;
       if (typeof since !== 'string' || !Number.isFinite(Date.parse(since)) ||
           new Date(since).toISOString() !== since) return blocked('LOCK_CORRUPTED');
-      return { state: 'busy', owner, since, file };
+      return { state: 'busy', owner, since, file, modified: info.mtimeMs };
     } catch (err) {
       // A writer may have paused before finishing its JSON or just released.
       return blocked(err instanceof SyntaxError ? 'LOCK_UNCONFIRMED' : ioCode(err));
@@ -162,8 +174,13 @@ function marker(root, usage = {}) {
     return first;
   }
 
-  function state() {
-    const { file, ...safe } = inspect();
+  function state(diagnostics = false) {
+    const { file, modified, ...safe } = inspect();
+    if (diagnostics === true && Number.isFinite(modified)) {
+      safe.lastSignalAt = new Date(modified).toISOString();
+      const age = Date.now() - modified;
+      safe.signalAgeSeconds = age >= 0 ? Math.floor(age / 1000) : null;
+    }
     return safe;
   }
 
@@ -332,18 +349,54 @@ function marker(root, usage = {}) {
     }
   }
 
-  function release(owner, id) {
-    const denied = code => failure(code, { state: 'unchanged', released: false });
-    if (!validOwner(owner)) return denied('INVALID_OWNER');
-    if (!validId(id)) return denied('INVALID_HANDLE');
+  // Always compare the acquisition ID as well as the role. A role can be reused.
+  function ownership(owner, id) {
+    if (!validOwner(owner)) return 'INVALID_OWNER';
+    if (!validId(id)) return 'INVALID_HANDLE';
     const actual = inspect();
-    if (actual.code) return { ...actual, released: false };
-    if (actual.state === 'free') return failure('LOCK_FREE', { state: 'free', released: false });
-    if (actual.owner !== owner) return denied('OWNER_MISMATCH');
-    const file = path.join(dir, owner + '--' + id + '.json');
-    if (actual.file !== file) return denied('INVALID_HANDLE');
+    if (actual.code) return actual.code;
+    if (actual.state === 'free') return 'LOCK_FREE';
+    if (actual.owner !== owner) return 'OWNER_MISMATCH';
+    if (actual.file !== path.join(dir, owner + '--' + id + '.json')) return 'INVALID_HANDLE';
+    return actual;
+  }
+
+  // A heartbeat only updates metadata on this turn's existing file. No expiry.
+  function heartbeat(owner, id) {
+    const denied = code => failure(code, { ok: false });
+    const actual = ownership(owner, id);
+    if (typeof actual === 'string') return denied(actual);
     try {
-      fs.unlinkSync(file);
+      const fd = fs.openSync(actual.file, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0));
+      try {
+        const info = fs.fstatSync(fd);
+        const current = fs.lstatSync(actual.file);
+        if (!current.isFile() || info.nlink !== 1 || info.dev !== current.dev || info.ino !== current.ino)
+          return denied('LOCK_UNCONFIRMED');
+        fs.futimesSync(fd, info.atime, new Date());
+      } finally { fs.closeSync(fd); }
+      const latest = ownership(owner, id);
+      return typeof latest === 'string' ? denied(latest) : { ok: true };
+    } catch (err) { return denied(ioCode(err)); }
+  }
+
+  function guard(owner, id, target, options) {
+    return observe(() => ownership(owner, id), target, options, false);
+  }
+
+  function settle(owner, id, target, options) {
+    return observe(() => ownership(owner, id), target, options, true);
+  }
+
+  function release(owner, id) {
+    const actual = ownership(owner, id);
+    if (typeof actual === 'string') {
+      const state = actual === 'LOCK_FREE' ? 'free' :
+        ['INVALID_OWNER', 'INVALID_HANDLE', 'OWNER_MISMATCH'].includes(actual) ? 'unchanged' : 'busy';
+      return failure(actual, { state, released: false });
+    }
+    try {
+      fs.unlinkSync(actual.file);
       // Only the caller that unlinked its matching record reaches this point.
       directoryOp(() => fs.rmdirSync(dir), ['ENOTEMPTY', 'EPERM', 'EACCES']);
       const elapsed = Date.now() - Date.parse(actual.since);
@@ -353,7 +406,7 @@ function marker(root, usage = {}) {
       return failure(ioCode(err), { state: 'busy', released: false });
     }
   }
-  return { state, take, release, wait, queue };
+  return { state, take, release, wait, queue, guard, settle, heartbeat };
 }
 
 // Diagnostics use the same redacted snapshot as status. No probes that write to disk.
@@ -363,7 +416,7 @@ function doctor() {
     directory: null, ageSeconds: null, recordValid: null };
   try { report.directory = dataDir(); }
   catch { return failure('INVALID_ROOT', { ...report, state: 'busy' }); }
-  const snapshot = marker(report.directory).state();
+  const snapshot = marker(report.directory).state(true);
   if (snapshot.since) {
     report.recordValid = true;
     const elapsed = Date.now() - Date.parse(snapshot.since);
@@ -373,10 +426,123 @@ function doctor() {
   return { ...report, ...snapshot };
 }
 
-// Only Windows interactive sessions have a built-in idle probe.
-function windowsQuietDelay(signal, timeout = 5000) {
-  // Only time remaining in the quiet period. Never read keys, positions or titles.
-  const query = String.raw`
+// A target is supplied by the caller's automation adapter, never inferred
+// from whichever window happens to be on top. Keep HWNDs lossless as strings.
+function validTarget(t) {
+  return Number.isInteger(t?.pid) && t.pid > 0 && t.pid <= 0xffffffff &&
+    typeof t.hwnd === 'string' && /^[1-9]\d{0,19}$/.test(t.hwnd) &&
+    BigInt(t.hwnd) <= 0xffffffffffffffffn;
+}
+
+// Both callbacks are observations only. The caller owns the entire turn,
+// including cleanup on error, cancellation, a new modal or a user takeover.
+async function observe(ownership, target, options = {}, settling) {
+  const denied = code => failure(code, { ok: false });
+  if (!validTarget(target) || !options || typeof options !== 'object') return denied('USAGE');
+  const { pid, hwnd } = target;
+  if (options.fromWindow !== undefined && (!settling || !validTarget(options.fromWindow)))
+    return denied('USAGE');
+  let closing = options.fromWindow && { pid: options.fromWindow.pid, hwnd: options.fromWindow.hwnd };
+  let closingUntil;
+  const { readState, signal, timeoutMs = 5000, stableMs = settling ? 250 : 0, pollMs = 75 } = options;
+  let { probe } = options;
+  if ((settling && typeof readState !== 'function') ||
+      (probe !== undefined && typeof probe !== 'function') ||
+      (signal !== undefined && !(signal instanceof AbortSignal)) ||
+      !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10000 ||
+      !Number.isInteger(pollMs) || pollMs < 10 || pollMs > 500 ||
+      !Number.isInteger(stableMs) || stableMs < (settling ? 1 : 0) || stableMs > 2000)
+    return denied('USAGE');
+
+  const controller = new AbortController();
+  const end = performance.now() + timeoutMs;
+  const stop = () => controller.abort();
+  const timer = setTimeout(stop, timeoutMs);
+  const interrupted = new Promise(resolve =>
+    controller.signal.addEventListener('abort', () => resolve(null), { once: true }));
+  signal?.addEventListener('abort', stop, { once: true });
+
+  function checkpoint() {
+    if (signal?.aborted) throw 'WAIT_CANCELLED';
+    if (controller.signal.aborted || performance.now() >= end) throw 'CHECK_TIMEOUT';
+    const current = ownership();
+    if (typeof current === 'string') throw current;
+    if (performance.now() >= end) throw 'CHECK_TIMEOUT';
+  }
+
+  async function read(fn, error) {
+    checkpoint();
+    let value;
+    try { value = await Promise.race([fn(controller.signal), interrupted]); }
+    catch { checkpoint(); throw error; }
+    checkpoint();
+    return value;
+  }
+
+  async function checkWindow(state = 'pending') {
+    const current = await read(probe, 'PROBE_FAILED');
+    if (current?.idle === false) throw 'USER_ACTIVE';
+    if (current?.idle !== true || !validTarget(current)) throw 'PROBE_FAILED';
+    if (current.pid === pid && current.hwnd === hwnd) {
+      closing = null; // Returning to the old picker would be a new focus change.
+      return;
+    }
+    if (closing && state === 'pending' && closing.pid === current.pid && closing.hwnd === current.hwnd) {
+      closingUntil ??= performance.now() + 500;
+      if (performance.now() < closingUntil) return;
+    }
+    throw 'FOCUS_CHANGED';
+  }
+
+  // A slow app must not prevent us from noticing a user takeover. Keep
+  // at most one read in flight, and never repeat the original UI action.
+  async function checkApp() {
+    const pending = read(readState, 'STATE_UNKNOWN');
+    const tick = Symbol();
+    for (;;) {
+      const state = await Promise.race([pending, sleep(pollMs, tick, { signal: controller.signal })]);
+      if (state !== tick) return state;
+      await checkWindow();
+    }
+  }
+
+  try {
+    checkpoint();
+    if (!probe) probe = windowsProbe(controller.signal);
+    if (!probe) return denied('PROBE_FAILED');
+    if (settling) await checkWindow();
+    let stableSince;
+    for (;;) {
+      const state = settling ? await checkApp() : 'accepted';
+      if (state === 'cancelled') return denied('PICKER_CANCELLED');
+      if (state === 'modal') return denied('MODAL_OPEN');
+      if (state !== 'accepted' && state !== 'pending') return denied('STATE_UNKNOWN');
+      // A delayed app response may have outlived the original target.
+      await checkWindow(state);
+      checkpoint();
+      const now = performance.now();
+      if (now >= end) return denied('CHECK_TIMEOUT');
+      if (state === 'pending') stableSince = undefined;
+      else {
+        stableSince ??= now;
+        if (now - stableSince >= stableMs) return { ok: true };
+      }
+      await sleep(pollMs, undefined, { signal: controller.signal });
+    }
+  } catch (err) {
+    if (signal?.aborted) return denied('WAIT_CANCELLED');
+    if (controller.signal.aborted || performance.now() >= end) return denied('CHECK_TIMEOUT');
+    return denied(typeof err === 'string' && Object.hasOwn(messages, err) ? err : 'PROBE_FAILED');
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+    stop();
+  }
+}
+
+// Only Windows interactive sessions have a built-in probe. No titles, keys,
+// pointer positions or clipboard data leave the OS.
+const windowsQuery = String.raw`
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) { exit 2 }
 Add-Type -TypeDefinition @'
@@ -385,6 +551,17 @@ using System.Runtime.InteropServices;
 public static class TurnIdle {
   [StructLayout(LayoutKind.Sequential)] struct LastInput { public uint cbSize, time; }
   [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput info);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+  public static string Sample() {
+    var w = GetForegroundWindow();
+    uint pid;
+    if (w == IntPtr.Zero || GetWindowThreadProcessId(w, out pid) == 0 || pid == 0)
+      throw new InvalidOperationException();
+    uint delay = Remaining();
+    if (w != GetForegroundWindow()) throw new InvalidOperationException();
+    return pid + " " + w.ToInt64() + " " + delay;
+  }
   public static uint Remaining() {
     var info = new LastInput { cbSize = (uint)Marshal.SizeOf(typeof(LastInput)) };
     if (!GetLastInputInfo(ref info)) throw new InvalidOperationException();
@@ -394,10 +571,18 @@ public static class TurnIdle {
   }
 }
 '@
-[TurnIdle]::Remaining()
 `;
-  if (!process.env.SystemRoot || !path.isAbsolute(process.env.SystemRoot)) return null;
-  const exe = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+
+function windowsShell() {
+  if (process.platform !== 'win32' || !process.env.SystemRoot || !path.isAbsolute(process.env.SystemRoot))
+    return null;
+  return path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+}
+
+function windowsQuietDelay(signal, timeout = 5000) {
+  const exe = windowsShell();
+  if (!exe) return null;
+  const query = windowsQuery + '[TurnIdle]::Remaining()';
   return new Promise(resolve => {
     execFile(exe, ['-NoProfile', '-NonInteractive', '-Command', query], {
       windowsHide: true, encoding: 'utf8', signal, timeout
@@ -405,6 +590,42 @@ public static class TurnIdle {
       const value = output?.trim();
       resolve(!err && /^\d{1,5}$/.test(value) && Number(value) <= 10000 ? Number(value) : null);
     });
+  });
+}
+
+// One short-lived child per check, even when settling needs several samples.
+// Each line requests a fresh observation. No cached foreground data.
+function windowsProbe(signal) {
+  const exe = windowsShell();
+  if (!exe) return null;
+  const query = windowsQuery +
+    "while ([Console]::ReadLine() -eq 'sample') { [Console]::WriteLine([TurnIdle]::Sample()) }";
+  const child = spawn(exe, ['-NoProfile', '-NonInteractive', '-Command', query], {
+    windowsHide: true, stdio: ['pipe', 'pipe', 'ignore']
+  });
+  const lines = createInterface({ input: child.stdout });
+  let pending, closed = false;
+  function close() {
+    if (closed) return;
+    closed = true;
+    pending?.(null);
+    lines.close();
+    child.stdin.destroy();
+    child.kill();
+  }
+  signal.addEventListener('abort', close, { once: true });
+  for (const stream of [child, child.stdin, lines]) stream.on('error', close);
+  child.on('close', close);
+  lines.on('line', line => {
+    const match = /^(\d{1,10}) (\d{1,20}) (\d{1,5})$/.exec(line);
+    if (!pending || !match || Number(match[3]) > 10000) return close();
+    pending({ pid: Number(match[1]), hwnd: match[2], idle: match[3] === '0' });
+    pending = null;
+  });
+  return () => new Promise(resolve => {
+    if (closed || pending) return resolve(null);
+    pending = resolve;
+    child.stdin.write('sample\n');
   });
 }
 
@@ -546,6 +767,8 @@ function usageLog(root) {
 
 const commands = {
   'foreground <role> [seconds]': 'Queue until the user is idle for 10s (Windows, default 300s)',
+  'guard <role> <id> <pid> <hwnd> [stable-ms]': 'Check ownership, input and expected window (Windows)',
+  'heartbeat <role> <id>': 'Record a sign of activity for diagnostics only',
   'idle': 'Check user inactivity in this Windows session',
   'role': 'Derive a stable role from CODEX_THREAD_ID',
   'new-role': 'Generate a random role to save for this session',
@@ -563,10 +786,12 @@ const commands = {
 function prettyHelp() {
   return [`desktop-turn v` + VERSION, 'A cooperative desktop lock for local agents.',
     '', 'Usage', '  node desktop-turn.cjs <command>', '', 'Commands',
-    ...Object.entries(commands).map(([name, hint]) => '  ' + name.padEnd(30) + hint),
+    ...Object.entries(commands).map(([name, hint]) => '  ' + name.padEnd(43) + '  ' + hint),
     '', 'First use', '  node desktop-turn.cjs doctor',
     'Compare the directory in every agent. DESKTOP_TURN_DIR sets an absolute override.',
     'Use foreground on Windows. Elsewhere, supply your own user check with wait.',
+    'Use guard before input. Supply a trusted decimal PID and HWND, never a guessed target.',
+    'If a check fails, stop and release. Heartbeats cannot transfer ownership.',
     'Release in finally. Locks never expire. DESKTOP_TURN_LOG=0 disables usage writes.',
     'Use --help for JSON or --help --pretty for this page.'].join('\n');
 }
@@ -601,16 +826,24 @@ async function main(args, signal, usage, quietDelay) {
   if (mode === 'new-role' && args.length === 1) {
     return { role: 'win-' + randomBytes(12).toString('hex'), source: 'random' };
   }
-  const count = { status: 1, queue: 1, take: 2, release: 3 };
+  const count = { status: 1, queue: 1, take: 2, release: 3, heartbeat: 3 };
   if (mode === 'wait' || mode === 'foreground') {
     if (args.length !== 2 && !(args.length === 3 && /^[1-9]\d{0,2}$/.test(id) && Number(id) <= 300))
       return failure('USAGE');
+  } else if (mode === 'guard') {
+    if ((args.length !== 5 && args.length !== 6) || !/^[1-9]\d{0,9}$/.test(args[3]) ||
+        (args.length === 6 && !/^(0|[1-9]\d{0,3})$/.test(args[5]))) return failure('USAGE');
   } else if (count[mode] !== args.length) return failure('USAGE');
   let lock;
   try { lock = marker(dataDir(), usage); }
   catch { return failure('INVALID_ROOT', { state: 'busy' }); }
   if (mode === 'status') return lock.state();
   if (mode === 'queue') return lock.queue();
+  if (mode === 'heartbeat') return lock.heartbeat(owner, id);
+  if (mode === 'guard') {
+    return lock.guard(owner, id, { pid: Number(args[3]), hwnd: args[4] },
+      { signal, stableMs: Number(args[5] || 0) });
+  }
   if (mode === 'foreground') {
     if (!validOwner(owner)) return failure('INVALID_OWNER');
     if (typeof quietDelay !== 'function') return failure('IDLE_UNKNOWN');
@@ -623,7 +856,7 @@ async function main(args, signal, usage, quietDelay) {
 function runCli() {
   const quietDelay = process.platform === 'win32' ? windowsQuietDelay : undefined;
   const controller = new AbortController();
-  if (['foreground', 'wait'].includes(process.argv[2])) {
+  if (['foreground', 'wait', 'guard'].includes(process.argv[2])) {
     for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => controller.abort());
   }
   const usage = {};
@@ -632,6 +865,7 @@ function runCli() {
     if (result.code) {
       if (['take', 'wait', 'foreground'].includes(process.argv[2])) result.acquired = false;
       if (process.argv[2] === 'release') result.released = false;
+      if (['guard', 'heartbeat'].includes(process.argv[2])) result.ok = false;
       process.exitCode = 2;
     }
     const [action, role] = process.argv.slice(2, 4);

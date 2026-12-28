@@ -268,6 +268,35 @@ function runTests() {
     assert.equal(cli(['status']).state, 'free');
   });
 
+  test('unlink in progress blocks a turn without hiding a hard-linked record', t => {
+    const { lock, dir } = fixture(t);
+    const grant = lock.take('writer');
+    assert.equal(grant.acquired, true);
+    const stat = fs.lstatSync;
+    let links = 0;
+    const observation = t.mock.method(fs, 'lstatSync', (file, ...args) => {
+      const info = stat(file, ...args);
+      if (path.dirname(file) === dir && info?.isFile()) info.nlink = links;
+      return info;
+    });
+    try {
+      for (const [count, code] of [[0, 'LOCK_UNCONFIRMED'], [2, 'LOCK_CORRUPTED']]) {
+        links = count;
+        const state = lock.state();
+        assert.equal(state.state, 'busy');
+        assert.equal(state.code, code);
+        const other = lock.take('reader');
+        assert.equal(other.acquired, false);
+        assert.equal(other.id, undefined);
+        assert.equal(other.code, code);
+        assert.equal(lock.release('writer', grant.id).released, false);
+      }
+    } finally {
+      observation.mock.restore();
+      assert.equal(lock.release('writer', grant.id).released, true);
+    }
+  });
+
   test('transient read denial stays busy and persistent denial stays visible', t => {
     const { lock } = fixture(t);
     const h = lock.take('writer');
