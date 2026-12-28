@@ -10,6 +10,8 @@ Giving each agent its own browser tabs helps when the work stays in the browser.
 
 `desktop-turn` is a small Node.js command-line tool that lets agents and automation scripts share a lock. One caller holds the lock for a short sequence of desktop actions. The others can keep reading files, running tests or working in their own background tabs.
 
+![Without a lock, A types into B’s dialog. With desktop-turn, B retries after A finishes searching and releases the lock.](assets/desktop-turn-demo.gif)
+
 ## Where to put the lock
 
 In the search example, acquire the lock before clicking the field and release it after pressing Enter. Releasing it right after the click leaves a gap where another program can take focus. The desktop can usually be released while the editor looks up the results.
